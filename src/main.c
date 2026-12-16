@@ -1,5 +1,6 @@
 // PNG 3D Editor - editor ringan ala Godot untuk menyusun potongan atlas PNG jadi dunia 3D
 // raylib 5.5 + raygui 4.0
+// Fitur: simpan permanen (web: localStorage), undo/redo, buka atlas PNG dari HP
 #include "raylib.h"
 #include "rlgl.h"
 #define RAYGUI_IMPLEMENTATION
@@ -13,7 +14,10 @@
 #endif
 
 #define MAX_OBJ 512
+#define UNDO_MAX 40
+#define SCENE_BUF (MAX_OBJ * 110 + 200)
 #define SAVE_FILE "rakitan.txt"
+#define SAVE_KEY "png3d_scene"
 #define ATLAS_FILE "assets/atlas.png"
 #define PPU 64.0f /* piksel per unit dunia */
 
@@ -22,6 +26,8 @@ typedef struct {
     Vector3 pos;    /* pusat bidang */
     float rotX, rotY, scale;
 } Obj;
+
+typedef struct { int count, cw, ch; Obj o[MAX_OBJ]; } Snap;
 
 static Texture2D atlas;
 static int cellW = 64, cellH = 64, cols = 1, rows = 1;
@@ -34,38 +40,120 @@ static char status[96] = "Siap";
 static RenderTexture2D rt;
 static Vector3 gCam;
 
+static Snap undoSt[UNDO_MAX], redoSt[UNDO_MAX], last;
+static int undoN = 0, redoN = 0;
+static bool dirty = false;
+static double lastChange = 0;
+
+/* ======================= jembatan JavaScript (web) ======================= */
+#if defined(__EMSCRIPTEN__)
+EM_JS(int, js_save, (const char *key, const char *val), {
+    try { localStorage.setItem(UTF8ToString(key), UTF8ToString(val)); return 1; }
+    catch (e) { return 0; }
+});
+
+EM_JS(int, js_load, (const char *key, char *out, int cap), {
+    try {
+        var v = localStorage.getItem(UTF8ToString(key));
+        if (v === null) return -1;
+        stringToUTF8(v, out, cap);
+        return lengthBytesUTF8(v);
+    } catch (e) { return -1; }
+});
+
+EM_JS(void, js_init, (), {
+    window.png3dFeed = function (dataUrl, persist) {
+        try {
+            var b64 = dataUrl.substring(dataUrl.indexOf(',') + 1);
+            var bin = atob(b64);
+            var len = bin.length;
+            var ptr = Module._malloc(len);
+            for (var i = 0; i < len; i++) HEAPU8[ptr + i] = bin.charCodeAt(i);
+            if (persist) { try { localStorage.setItem('png3d_atlas', dataUrl); } catch (e) {} }
+            Module._OnAtlasBytes(ptr, len);
+        } catch (e) { console.log(e); }
+    };
+});
+
+EM_JS(void, js_pick_atlas, (), {
+    var inp = document.createElement('input');
+    inp.type = 'file';
+    inp.accept = 'image/png,image/jpeg';
+    inp.onchange = function () {
+        var f = inp.files[0];
+        if (!f) return;
+        var r = new FileReader();
+        r.onload = function () { window.png3dFeed(r.result, true); };
+        r.readAsDataURL(f);
+    };
+    inp.click();
+});
+
+EM_JS(void, js_restore_atlas, (), {
+    try {
+        var d = localStorage.getItem('png3d_atlas');
+        if (d) window.png3dFeed(d, false);
+    } catch (e) {}
+});
+#endif
+
+/* ======================= atlas ======================= */
 static void Recount(void)
 {
     if (cellW < 8) cellW = 8;
     if (cellH < 8) cellH = 8;
-    cols = atlas.width / cellW; if (cols < 1) cols = 1;
-    rows = atlas.height / cellH; if (rows < 1) rows = 1;
+    if (atlas.id) {
+        cols = atlas.width / cellW; if (cols < 1) cols = 1;
+        rows = atlas.height / cellH; if (rows < 1) rows = 1;
+    }
     if (selCell >= cols * rows) selCell = cols * rows - 1;
     if (selCell < 0) selCell = 0;
 }
 
-static void LoadAtlas(void)
+static void SetAtlasImage(Image img)
 {
-    if (FileExists(ATLAS_FILE)) {
-        atlas = LoadTexture(ATLAS_FILE);
-        snprintf(status, sizeof status, "Atlas: %s", ATLAS_FILE);
-    } else {
-        /* atlas contoh otomatis supaya langsung bisa dicoba */
-        Image img = GenImageColor(256, 256, BLANK);
-        for (int i = 0; i < 16; i++) {
-            int x = (i % 4) * 64, y = (i / 4) * 64;
-            ImageDrawRectangle(&img, x, y, 64, 64, ColorFromHSV(i * 22.0f, 0.5f, 0.9f));
-            ImageDrawRectangleLines(&img, (Rectangle){ x, y, 64, 64 }, 2, BLACK);
-            ImageDrawText(&img, TextFormat("%d", i), x + 8, y + 8, 20, BLACK);
-        }
-        atlas = LoadTextureFromImage(img);
-        UnloadImage(img);
-        snprintf(status, sizeof status, "Atlas contoh (taruh %s)", ATLAS_FILE);
-    }
+    if (atlas.id) UnloadTexture(atlas);
+    atlas = LoadTextureFromImage(img);
+    UnloadImage(img);
     SetTextureFilter(atlas, TEXTURE_FILTER_POINT);
     Recount();
 }
 
+#if defined(__EMSCRIPTEN__)
+EMSCRIPTEN_KEEPALIVE void OnAtlasBytes(unsigned char *data, int len)
+{
+    const char *ext = (len > 2 && data[0] == 0xFF && data[1] == 0xD8) ? ".jpg" : ".png";
+    Image img = LoadImageFromMemory(ext, data, len);
+    free(data);
+    if (img.data == NULL) { snprintf(status, sizeof status, "Gagal membaca gambar"); return; }
+    SetAtlasImage(img);
+    snprintf(status, sizeof status, "Atlas dimuat %dx%d", atlas.width, atlas.height);
+}
+#endif
+
+static void LoadAtlas(void)
+{
+    if (FileExists(ATLAS_FILE)) {
+        SetAtlasImage(LoadImage(ATLAS_FILE));
+        snprintf(status, sizeof status, "Atlas: %s", ATLAS_FILE);
+        return;
+    }
+    /* atlas contoh otomatis supaya langsung bisa dicoba */
+    Image img = GenImageColor(256, 256, BLANK);
+    for (int i = 0; i < 16; i++) {
+        int x = (i % 4) * 64, y = (i / 4) * 64;
+        ImageDrawRectangle(&img, x, y, 64, 64, ColorFromHSV(i * 22.0f, 0.5f, 0.9f));
+        ImageDrawRectangleLines(&img, (Rectangle){ x, y, 64, 64 }, 2, BLACK);
+        ImageDrawText(&img, TextFormat("%d", i), x + 8, y + 8, 20, BLACK);
+    }
+    SetAtlasImage(img);
+    snprintf(status, sizeof status, "Atlas contoh - tekan Buka PNG");
+#if defined(__EMSCRIPTEN__)
+    js_restore_atlas(); /* pakai atlas yang pernah dibuka sebelumnya, kalau ada */
+#endif
+}
+
+/* ======================= objek ======================= */
 static void AddObj(int cell, Vector3 pos, float rx, float ry, float s)
 {
     if (objCount >= MAX_OBJ) { snprintf(status, sizeof status, "Penuh (%d)", MAX_OBJ); return; }
@@ -98,22 +186,26 @@ static void DeleteSelected(void)
     if (selected >= objCount) selected = objCount - 1;
 }
 
-static void SaveScene(void)
+/* ======================= simpan / muat ======================= */
+static void SaveScene(bool quiet)
 {
-    static char buf[MAX_OBJ * 110 + 200];
+    static char buf[SCENE_BUF];
     int n = snprintf(buf, sizeof buf, "cell %d %d\n", cellW, cellH);
     for (int i = 0; i < objCount && n < (int)sizeof buf - 120; i++)
         n += snprintf(buf + n, sizeof buf - n, "obj %d %.3f %.3f %.3f %.2f %.2f %.3f\n",
                       objs[i].cell, objs[i].pos.x, objs[i].pos.y, objs[i].pos.z,
                       objs[i].rotX, objs[i].rotY, objs[i].scale);
+#if defined(__EMSCRIPTEN__)
+    bool ok = js_save(SAVE_KEY, buf) != 0;
+#else
     bool ok = SaveFileText(SAVE_FILE, buf);
-    snprintf(status, sizeof status, ok ? "Disimpan: %s" : "Gagal simpan", SAVE_FILE);
+#endif
+    if (ok) snprintf(status, sizeof status, quiet ? "Tersimpan otomatis" : "Tersimpan");
+    else snprintf(status, sizeof status, "Gagal simpan");
 }
 
-static void LoadScene(void)
+static void ParseScene(char *txt)
 {
-    char *txt = LoadFileText(SAVE_FILE);
-    if (!txt) { snprintf(status, sizeof status, "Tidak ada %s", SAVE_FILE); return; }
     objCount = 0; selected = -1;
     char *line = txt;
     while (line && *line) {
@@ -126,11 +218,83 @@ static void LoadScene(void)
             objs[objCount++] = o;
         line = nl ? nl + 1 : NULL;
     }
-    UnloadFileText(txt);
     Recount();
     snprintf(status, sizeof status, "Dimuat: %d objek", objCount);
 }
 
+static void LoadScene(bool quiet)
+{
+#if defined(__EMSCRIPTEN__)
+    static char buf[SCENE_BUF];
+    int n = js_load(SAVE_KEY, buf, SCENE_BUF);
+    if (n < 0) { if (!quiet) snprintf(status, sizeof status, "Belum ada simpanan"); return; }
+    if (n >= SCENE_BUF) n = SCENE_BUF - 1;
+    buf[n] = 0;
+    ParseScene(buf);
+#else
+    char *txt = LoadFileText(SAVE_FILE);
+    if (!txt) { if (!quiet) snprintf(status, sizeof status, "Tidak ada %s", SAVE_FILE); return; }
+    ParseScene(txt);
+    UnloadFileText(txt);
+#endif
+}
+
+/* ======================= undo / redo ======================= */
+static void TakeSnap(Snap *s)
+{
+    s->count = objCount; s->cw = cellW; s->ch = cellH;
+    memcpy(s->o, objs, objCount * sizeof(Obj));
+}
+
+static void ApplySnap(const Snap *s)
+{
+    objCount = s->count; cellW = s->cw; cellH = s->ch;
+    memcpy(objs, s->o, objCount * sizeof(Obj));
+    Recount();
+    if (selected >= objCount) selected = objCount - 1;
+}
+
+static bool SameAsLast(void)
+{
+    return last.count == objCount && last.cw == cellW && last.ch == cellH &&
+           memcmp(last.o, objs, objCount * sizeof(Obj)) == 0;
+}
+
+static void PushSnap(Snap *st, int *n, const Snap *s)
+{
+    if (*n == UNDO_MAX) { memmove(&st[0], &st[1], (UNDO_MAX - 1) * sizeof(Snap)); (*n)--; }
+    st[(*n)++] = *s;
+}
+
+/* dipanggil tiap frame: kalau ada perubahan, simpan keadaan sebelumnya ke undo */
+static void TrackChanges(void)
+{
+    if (SameAsLast()) return;
+    PushSnap(undoSt, &undoN, &last);
+    redoN = 0;
+    TakeSnap(&last);
+    dirty = true; lastChange = GetTime();
+}
+
+static void DoUndo(void)
+{
+    if (undoN == 0) return;
+    PushSnap(redoSt, &redoN, &last);
+    ApplySnap(&undoSt[--undoN]);
+    TakeSnap(&last);
+    dirty = true; lastChange = GetTime();
+}
+
+static void DoRedo(void)
+{
+    if (redoN == 0) return;
+    PushSnap(undoSt, &undoN, &last);
+    ApplySnap(&redoSt[--redoN]);
+    TakeSnap(&last);
+    dirty = true; lastChange = GetTime();
+}
+
+/* ======================= gambar ======================= */
 static void DrawObj(const Obj *o, bool sel)
 {
     int cx = o->cell % cols, cy = o->cell / cols;
@@ -193,6 +357,25 @@ static void Frame(void)
         rt = LoadRenderTexture((int)vp.width, (int)vp.height);
     }
 
+    /* pintasan keyboard (desktop) */
+    if (IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL)) {
+        if (IsKeyPressed(KEY_Z)) DoUndo();
+        if (IsKeyPressed(KEY_Y)) DoRedo();
+    }
+
+    /* desktop: seret file PNG ke jendela untuk ganti atlas */
+    if (IsFileDropped()) {
+        FilePathList fl = LoadDroppedFiles();
+        if (fl.count > 0 && (IsFileExtension(fl.paths[0], ".png") || IsFileExtension(fl.paths[0], ".jpg"))) {
+            Image img = LoadImage(fl.paths[0]);
+            if (img.data) {
+                SetAtlasImage(img);
+                snprintf(status, sizeof status, "Atlas dimuat %dx%d", atlas.width, atlas.height);
+            }
+        }
+        UnloadDroppedFiles(fl);
+    }
+
     /* kamera orbit: seret di viewport */
     if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(m, vp)) dragging = true;
     if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) dragging = false;
@@ -235,15 +418,28 @@ static void Frame(void)
     BeginDrawing();
     ClearBackground((Color){ 32, 34, 40, 255 });
     DrawTextureRec(rt.texture, (Rectangle){ 0, 0, vp.width, -vp.height }, (Vector2){ vp.x, vp.y }, WHITE);
+    DrawText(status, (int)vp.x + 8, (int)(vp.y + vp.height) - 22, 16, LIGHTGRAY);
 
     /* ===== bar atas ===== */
     DrawRectangle(0, 0, W, TH, (Color){ 50, 54, 62, 255 });
     DrawText("PNG 3D Editor", 10, 11, 20, RAYWHITE);
-    if (GuiButton((Rectangle){ 200, 5, 90, 30 }, "Simpan")) SaveScene();
-    if (GuiButton((Rectangle){ 296, 5, 90, 30 }, "Muat")) LoadScene();
+    if (GuiButton((Rectangle){ 200, 5, 90, 30 }, "Simpan")) SaveScene(false);
+    if (GuiButton((Rectangle){ 296, 5, 90, 30 }, "Muat")) LoadScene(false);
     if (GuiButton((Rectangle){ 392, 5, 40, 30 }, "+")) camDist -= 1.0f;
     if (GuiButton((Rectangle){ 438, 5, 40, 30 }, "-")) camDist += 1.0f;
-    DrawText(status, 490, 12, 16, LIGHTGRAY);
+    if (undoN == 0) GuiSetState(STATE_DISABLED);
+    if (GuiButton((Rectangle){ 484, 5, 70, 30 }, "Undo")) DoUndo();
+    GuiSetState(STATE_NORMAL);
+    if (redoN == 0) GuiSetState(STATE_DISABLED);
+    if (GuiButton((Rectangle){ 560, 5, 70, 30 }, "Redo")) DoRedo();
+    GuiSetState(STATE_NORMAL);
+    if (GuiButton((Rectangle){ 636, 5, 100, 30 }, "Buka PNG")) {
+#if defined(__EMSCRIPTEN__)
+        js_pick_atlas();
+#else
+        snprintf(status, sizeof status, "Seret file PNG ke jendela ini");
+#endif
+    }
 
     /* ===== kiri: Scene ===== */
     GuiPanel((Rectangle){ 0, TH, LW, H - TH }, "Scene");
@@ -258,9 +454,8 @@ static void Frame(void)
     int active = selected;
     GuiListView((Rectangle){ 6, TH + 30, LW - 12, H - TH - 30 - 52 }, listText, &listScroll, &active);
     if (objCount > 0 && active >= 0 && active < objCount) selected = active;
-    if (GuiButton((Rectangle){ 6, H - 44, 90, 36 }, "Tambah")) {
+    if (GuiButton((Rectangle){ 6, H - 44, 90, 36 }, "Tambah"))
         AddObj(selCell, (Vector3){ 0, cellH / PPU * 0.5f, 0 }, 0, 0, 1.0f);
-    }
     if (GuiButton((Rectangle){ 104, H - 44, 90, 36 }, "Hapus")) DeleteSelected();
 
     /* ===== kanan: Inspector ===== */
@@ -311,6 +506,10 @@ static void Frame(void)
     GuiLabel((Rectangle){ cx0, H - BH + 106, 178, 24 }, TextFormat("Sel terpilih: %d", selCell));
     GuiLabel((Rectangle){ cx0, H - BH + 130, 178, 24 }, TextFormat("Grid: %d x %d", cols, rows));
     EndDrawing();
+
+    /* catat perubahan untuk undo, dan simpan otomatis setelah 1,5 detik tanpa perubahan */
+    TrackChanges();
+    if (dirty && GetTime() - lastChange > 1.5) { SaveScene(true); dirty = false; }
 }
 
 int main(void)
@@ -321,7 +520,12 @@ int main(void)
     GuiSetStyle(DEFAULT, TEXT_SIZE, 18);
     GuiSetStyle(LISTVIEW, LIST_ITEMS_HEIGHT, 30);
     rt = LoadRenderTexture(540, 300);
+#if defined(__EMSCRIPTEN__)
+    js_init();
+#endif
     LoadAtlas();
+    LoadScene(true);
+    TakeSnap(&last);
 #if defined(__EMSCRIPTEN__)
     emscripten_set_main_loop(Frame, 0, 1);
 #else

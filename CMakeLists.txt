@@ -35,9 +35,14 @@ target_link_libraries(engine raylib)
 
 if(EMSCRIPTEN)
     set_target_properties(engine PROPERTIES OUTPUT_NAME "index")
-    target_link_options(engine PRIVATE -sUSE_GLFW=3 -sALLOW_MEMORY_GROWTH=1)
+    target_link_options(engine PRIVATE
+        -sUSE_GLFW=3
+        -sALLOW_MEMORY_GROWTH=1
+        "-sEXPORTED_FUNCTIONS=_main,_malloc,_free,_OnAtlasBytes"
+        "-sEXPORTED_RUNTIME_METHODS=UTF8ToString,stringToUTF8,lengthBytesUTF8,HEAPU8")
     if(EXISTS ${CMAKE_SOURCE_DIR}/assets/atlas.png)
-        target_link_options(engine PRIVATE "--preload-file=${CMAKE_SOURCE_DIR}/assets@/assets")
+        target_link_options(engine PRIVATE
+            "SHELL:--preload-file ${CMAKE_SOURCE_DIR}/assets@/assets")
     endif()
 elseif(EXISTS ${CMAKE_SOURCE_DIR}/assets)
     add_custom_command(TARGET engine POST_BUILD
