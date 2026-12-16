@@ -36,6 +36,8 @@ static int objCount = 0, selected = -1, selCell = 0, listScroll = 0;
 static float camYaw = 0.6f, camPitch = 0.5f, camDist = 8.0f;
 static Vector3 camTarget = { 0, 1, 0 };
 static bool dragging = false;
+static Vector2 prevM;
+static float rowH = 30;
 static char status[96] = "Siap";
 static RenderTexture2D rt;
 static Vector3 gCam;
@@ -95,6 +97,9 @@ EM_JS(void, js_restore_atlas, (), {
         if (d) window.png3dFeed(d, false);
     } catch (e) {}
 });
+
+EM_JS(int, js_win_w, (), { return Math.floor(window.innerWidth); });
+EM_JS(int, js_win_h, (), { return Math.floor(window.innerHeight); });
 #endif
 
 /* ======================= atlas ======================= */
@@ -335,17 +340,25 @@ static int CmpFar(const void *pa, const void *pb)
 /* baris inspector:  label [-] nilai [+] */
 static void Row(float x, float y, float w, const char *label, float *v, float step, float mn, float mx)
 {
-    GuiLabel((Rectangle){ x, y, 58, 30 }, label);
-    if (GuiButton((Rectangle){ x + 58, y, 34, 30 }, "-")) *v -= step;
-    GuiLabel((Rectangle){ x + 98, y, w - 98 - 38, 30 }, TextFormat("%.2f", *v));
-    if (GuiButton((Rectangle){ x + w - 34, y, 34, 30 }, "+")) *v += step;
+    GuiLabel((Rectangle){ x, y, 58, rowH }, label);
+    if (GuiButton((Rectangle){ x + 58, y, 34, rowH }, "-")) *v -= step;
+    GuiLabel((Rectangle){ x + 98, y, w - 98 - 38, rowH }, TextFormat("%.2f", *v));
+    if (GuiButton((Rectangle){ x + w - 34, y, 34, rowH }, "+")) *v += step;
     if (*v < mn) *v = mn;
     if (*v > mx) *v = mx;
 }
 
 static void Frame(void)
 {
+#if defined(__EMSCRIPTEN__)
+    {   /* kanvas selalu mengikuti ukuran jendela browser */
+        int ww = js_win_w(), wh = js_win_h();
+        if (ww > 100 && wh > 100 && (ww != GetScreenWidth() || wh != GetScreenHeight()))
+            SetWindowSize(ww, wh);
+    }
+#endif
     int W = GetScreenWidth(), H = GetScreenHeight();
+    GuiSetStyle(DEFAULT, TEXT_SIZE, H < 400 ? 14 : 18);
     const int TH = 40, LW = 200, RW = 240, BH = 170;
     Rectangle vp = { LW, TH, W - LW - RW, H - TH - BH };
     if (vp.width < 16) vp.width = 16;
@@ -377,10 +390,15 @@ static void Frame(void)
     }
 
     /* kamera orbit: seret di viewport */
-    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(m, vp)) dragging = true;
+    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(m, vp)) { dragging = true; prevM = m; }
     if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) dragging = false;
     if (dragging) {
-        Vector2 d = GetMouseDelta();
+        Vector2 d = { m.x - prevM.x, m.y - prevM.y };
+        prevM = m;
+        if (d.x > 50) d.x = 50;
+        if (d.x < -50) d.x = -50;
+        if (d.y > 50) d.y = 50;
+        if (d.y < -50) d.y = -50;
         camYaw -= d.x * 0.01f;
         camPitch += d.y * 0.01f;
         if (camPitch > 1.5f) camPitch = 1.5f;
@@ -463,20 +481,26 @@ static void Frame(void)
     float ix = W - RW + 10, iw = RW - 20, iy = TH + 34;
     if (selected >= 0 && selected < objCount) {
         Obj *o = &objs[selected];
-        Row(ix, iy,       iw, "X",    &o->pos.x, 0.25f, -100, 100);
-        Row(ix, iy + 34,  iw, "Y",    &o->pos.y, 0.25f, -100, 100);
-        Row(ix, iy + 68,  iw, "Z",    &o->pos.z, 0.25f, -100, 100);
-        Row(ix, iy + 102, iw, "RotX", &o->rotX,  15.0f, -360, 360);
-        Row(ix, iy + 136, iw, "RotY", &o->rotY,  15.0f, -360, 360);
-        Row(ix, iy + 170, iw, "Skala", &o->scale, 0.25f, 0.25f, 20);
-        GuiLabel((Rectangle){ ix, iy + 208, iw, 24 }, TextFormat("Potongan: %d", o->cell));
-        if (GuiButton((Rectangle){ ix, iy + 234, iw, 32 }, "Pakai potongan terpilih")) o->cell = selCell;
-        GuiLabel((Rectangle){ ix, iy + 274, iw, 24 }, "Tambah di sisi:");
+        /* k < 1 memampatkan inspector kalau layar pendek */
+        float k = (H - iy - 6) / 368.0f;
+        if (k > 1.0f) k = 1.0f;
+        if (k < 0.7f) k = 0.7f;
+        rowH = 30 * k;
+        Row(ix, iy,           iw, "X",    &o->pos.x, 0.25f, -100, 100);
+        Row(ix, iy + 34 * k,  iw, "Y",    &o->pos.y, 0.25f, -100, 100);
+        Row(ix, iy + 68 * k,  iw, "Z",    &o->pos.z, 0.25f, -100, 100);
+        Row(ix, iy + 102 * k, iw, "RotX", &o->rotX,  15.0f, -360, 360);
+        Row(ix, iy + 136 * k, iw, "RotY", &o->rotY,  15.0f, -360, 360);
+        Row(ix, iy + 170 * k, iw, "Skala", &o->scale, 0.25f, 0.25f, 20);
+        rowH = 30;
+        GuiLabel((Rectangle){ ix, iy + 208 * k, iw, 24 * k }, TextFormat("Potongan: %d", o->cell));
+        if (GuiButton((Rectangle){ ix, iy + 234 * k, iw, 32 * k }, "Pakai potongan terpilih")) o->cell = selCell;
+        GuiLabel((Rectangle){ ix, iy + 274 * k, iw, 24 * k }, "Tambah di sisi:");
         float bw = (iw - 6) / 2;
-        if (GuiButton((Rectangle){ ix,          iy + 300, bw, 32 }, "Kiri"))  AddSide(0);
-        if (GuiButton((Rectangle){ ix + bw + 6, iy + 300, bw, 32 }, "Kanan")) AddSide(1);
-        if (GuiButton((Rectangle){ ix,          iy + 336, bw, 32 }, "Atas"))  AddSide(2);
-        if (GuiButton((Rectangle){ ix + bw + 6, iy + 336, bw, 32 }, "Bawah")) AddSide(3);
+        if (GuiButton((Rectangle){ ix,          iy + 300 * k, bw, 32 * k }, "Kiri"))  AddSide(0);
+        if (GuiButton((Rectangle){ ix + bw + 6, iy + 300 * k, bw, 32 * k }, "Kanan")) AddSide(1);
+        if (GuiButton((Rectangle){ ix,          iy + 336 * k, bw, 32 * k }, "Atas"))  AddSide(2);
+        if (GuiButton((Rectangle){ ix + bw + 6, iy + 336 * k, bw, 32 * k }, "Bawah")) AddSide(3);
     } else {
         GuiLabel((Rectangle){ ix, iy, iw, 60 }, "Pilih objek di\ndaftar Scene");
     }
@@ -514,8 +538,8 @@ static void Frame(void)
 
 int main(void)
 {
+    SetConfigFlags(FLAG_WINDOW_RESIZABLE);
     InitWindow(960, 540, "PNG 3D Editor");
-    SetWindowState(FLAG_WINDOW_RESIZABLE);
     SetTargetFPS(60);
     GuiSetStyle(DEFAULT, TEXT_SIZE, 18);
     GuiSetStyle(LISTVIEW, LIST_ITEMS_HEIGHT, 30);
