@@ -26,8 +26,9 @@
 #define WORK_ID "kerja"
 #define WORLD_ID "dunia"
 #define LIB_KEY "png3d_lib2"
+#define SCRIBBLE_ENABLED 0   /* 1 = coretan di dalam bidang menyala lagi */
 
-enum { P_RECT = 0, P_NGON = 1, P_BOX = 2 };
+enum { P_RECT = 0, P_NGON = 1, P_BOX = 2, P_CYL = 3 };
 enum { MODE_RAKIT = 0, MODE_DUNIA = 1, MODE_MAIN = 2 };
 
 /* semua anggota 4 byte -> tidak ada padding, aman disimpan langsung ke .bin */
@@ -63,7 +64,9 @@ typedef struct { float *v; unsigned char *c; int n, cap; } Baked;
 /* rakitan yang sudah jadi mesh di GPU, siap digambar berkali-kali */
 typedef struct {
     char name[32];
-    Mesh mesh;
+    Mesh mesh[3];       /* tiga variasi goyangan garis */
+    Mesh hull[3];       /* kulit hitam untuk garis siluet silinder/kerucut */
+    int hasHull;
     int ok;
     float minx, maxx, miny, maxy, minz, maxz;
     float radius;
@@ -85,6 +88,8 @@ static float rowH = 30;
 
 static Baked bk;
 static Baked *bkT = &bk;
+static Baked bkHull;
+static Baked *bkHT = &bkHull;
 static unsigned joinMask[MAX_PARTS];
 
 static Snap undoSt[UNDO_MAX], redoSt[UNDO_MAX], last;
@@ -108,6 +113,7 @@ static double worldChange = 0;
 static Proto playerProto;
 static bool playerOk = false;
 static Material matDef;
+static int wobbleFrame = 0, wobbleOn = 1;
 static Vector3 pl = { 0, 0, 3 };
 static float plYaw = 0, plBob = 0;
 static float pcYaw = 0, pcPitch = 0.35f, pcDist = 5.0f;
@@ -252,6 +258,7 @@ static int PartPoly(const Part *p, Vector2 *pts, int *grp)
 static int PartGroups(const Part *p)
 {
     if (p->type == P_BOX) return 12;
+    if (p->type == P_CYL) return 2; /* 0 = lingkaran atas, 1 = lingkaran bawah */
     if (p->type == P_NGON) { int n = p->sides; if (n < 3) n = 3; if (n > 24) n = 24; return n; }
     return (p->radius < 0.01f) ? 4 : 8;
 }
@@ -275,7 +282,7 @@ static int BoxEdgeId(int a, int b)
 
 static void Sanitize(Part *p)
 {
-    if (p->type < 0 || p->type > 2) p->type = P_RECT;
+    if (p->type < 0 || p->type > 3) p->type = P_RECT;
     if (p->sides < 3) p->sides = 3;
     if (p->sides > 24) p->sides = 24;
     if (p->w < 0.05f) p->w = 0.05f;
@@ -309,6 +316,29 @@ static void Tri(const Part *pt, Vector3 a, Vector3 b, Vector3 c, Color col)
     BkPush(Xf(pt, a), col); BkPush(Xf(pt, b), col); BkPush(Xf(pt, c), col);
 }
 
+static void HullPush(Vector3 p)
+{
+    Baked *b = bkHT;
+    if (b->n + 1 > b->cap) {
+        b->cap = b->cap ? b->cap * 2 : 4096;
+        b->v = (float *)realloc(b->v, (size_t)b->cap * 3 * sizeof(float));
+        b->c = (unsigned char *)realloc(b->c, (size_t)b->cap * 3);
+    }
+    b->v[b->n * 3] = p.x; b->v[b->n * 3 + 1] = p.y; b->v[b->n * 3 + 2] = p.z;
+    b->c[b->n * 3] = 20; b->c[b->n * 3 + 1] = 20; b->c[b->n * 3 + 2] = 20;
+    b->n++;
+}
+
+/* segitiga yang sisi depannya (berlawanan arah jarum jam) selalu menghadap 'out' */
+static void TriOut(const Part *pt, Vector3 a, Vector3 b, Vector3 c, Vector3 out, Color col, int hull)
+{
+    Vector3 n = vcross(vsub(b, a), vsub(c, a));
+    if (vdot(n, out) < 0) { Vector3 t = b; b = c; c = t; }
+    Vector3 A = Xf(pt, a), B = Xf(pt, b), C = Xf(pt, c);
+    if (hull) { HullPush(A); HullPush(B); HullPush(C); }
+    else { BkPush(A, col); BkPush(B, col); BkPush(C, col); }
+}
+
 static void Ribbon(const Part *pt, const Vector3 *P, const float *W, int m, Vector3 wdir, Vector3 off, Color col)
 {
     for (int i = 0; i + 1 < m; i++) {
@@ -334,7 +364,7 @@ static void Stroke(const Part *pt, Vector3 A, Vector3 B, Vector3 nrm, int both, 
     if (segs < 4) segs = 4;
     if (segs > 24) segs = 24;
     Vector3 P[26]; float W[26];
-    float amp = fminf(0.02f, len * 0.04f);
+    float amp = fminf(0.03f, len * 0.06f);
     for (int i = 0; i <= segs; i++) {
         float t = (float)i / segs;
         float wob = (i == 0 || i == segs) ? 0.0f : (Rnd(seed, tag, (unsigned)i) - 0.5f) * 2.0f * amp;
@@ -359,7 +389,7 @@ static void DecorFace(const Part *p, const Vector3 *poly, int n, const unsigned 
             enabled[ne++] = e;
             Stroke(p, poly[e], poly[(e + 1) % n], nrm, both, lw, 0, seed, tag0 + (unsigned)e);
         }
-    if (ne == 0 || p->scribble <= 0) return;
+    if (!SCRIBBLE_ENABLED || ne == 0 || p->scribble <= 0) return;
     Vector3 c = { 0, 0, 0 };
     for (int i = 0; i < n; i++) c = vadd(c, poly[i]);
     c = vmul(c, 1.0f / n);
@@ -427,6 +457,94 @@ static void BakeBox(const Part *p)
     }
 }
 
+/* garis lingkaran yang menyambung (bukan potongan-potongan), sedikit bergoyang */
+static void RingRibbon(const Part *pt, const Vector3 *V, int n, Vector3 off, float lw, unsigned seed, unsigned tag)
+{
+    Color black = { 20, 20, 20, 255 };
+    for (int i = 0; i < n; i++) {
+        int i2 = (i + 1) % n;
+        Vector3 r0 = vnorm((Vector3){ V[i].x, 0, V[i].z }), r1 = vnorm((Vector3){ V[i2].x, 0, V[i2].z });
+        float w0 = lw * (0.75f + 0.5f * Rnd(seed, tag, (unsigned)i));
+        float w1 = lw * (0.75f + 0.5f * Rnd(seed, tag, (unsigned)i2));
+        Vector3 p0 = vadd(V[i], vmul(r0, (Rnd(seed, tag + 50, (unsigned)i) - 0.5f) * 0.02f));
+        Vector3 p1 = vadd(V[i2], vmul(r1, (Rnd(seed, tag + 50, (unsigned)i2) - 0.5f) * 0.02f));
+        Vector3 a0 = vadd(vadd(p0, vmul(r0, w0 * 0.5f)), off), a1 = vadd(vsub(p0, vmul(r0, w0 * 0.5f)), off);
+        Vector3 b0 = vadd(vadd(p1, vmul(r1, w1 * 0.5f)), off), b1 = vadd(vsub(p1, vmul(r1, w1 * 0.5f)), off);
+        Tri(pt, a0, a1, b0, black);
+        Tri(pt, a1, b1, b0, black);
+    }
+}
+
+/* silinder / kerucut: sumbu tegak (Y). radius = rasio lingkaran atas (1 = silinder, 0 = kerucut) */
+static void BakeCyl(const Part *p)
+{
+    int n = p->sides;
+    if (n < 3) n = 3;
+    if (n > 24) n = 24;
+    float tr = p->radius;
+    if (tr < 0) tr = 0;
+    if (tr > 1) tr = 1;
+    float rbx = p->w * 0.5f, rbz = p->d * 0.5f, rtx = rbx * tr, rtz = rbz * tr;
+    float y0 = -p->h * 0.5f, y1 = p->h * 0.5f;
+    Vector3 B[25], T[25];
+    for (int i = 0; i <= n; i++) {
+        float a = 2.0f * PI * (float)(i % n) / n;
+        B[i] = (Vector3){ cosf(a) * rbx, y0, sinf(a) * rbz };
+        T[i] = (Vector3){ cosf(a) * rtx, y1, sinf(a) * rtz };
+    }
+    Vector3 L = vnorm((Vector3){ 0.35f, 0.8f, 0.5f });
+    float slope = ((rbx - rtx) + (rbz - rtz)) * 0.5f;
+    for (int i = 0; i < n; i++) {
+        float am = 2.0f * PI * ((float)i + 0.5f) / n;
+        Vector3 nr = vnorm((Vector3){ cosf(am) * p->h, slope, sinf(am) * p->h });
+        float lit = fmaxf(0.0f, vdot(Rot(p, nr), L));
+        float g = p->gray * (0.80f + 0.20f * lit);
+        if (g > 255) g = 255;
+        Color col = { (unsigned char)g, (unsigned char)g, (unsigned char)g, 255 };
+        TriOut(p, B[i], B[i + 1], T[i + 1], nr, col, 0);
+        TriOut(p, B[i], T[i + 1], T[i], nr, col, 0);
+    }
+    Color capTop = FillColor(p, 1.0f), capBot = FillColor(p, 0.0f);
+    int hasTop = tr > 0.02f;
+    if (hasTop) for (int i = 0; i < n; i++) TriOut(p, (Vector3){ 0, y1, 0 }, T[i], T[i + 1], (Vector3){ 0, 1, 0 }, capTop, 0);
+    for (int i = 0; i < n; i++) TriOut(p, (Vector3){ 0, y0, 0 }, B[i], B[i + 1], (Vector3){ 0, -1, 0 }, capBot, 0);
+    if (!p->outline) return;
+
+    unsigned seed = (unsigned)p->seed;
+    float lw = p->lineW;
+    /* garis lingkaran atas dan bawah */
+    if (hasTop && !((p->edgeOff >> 0) & 1u)) {
+        RingRibbon(p, T, n, (Vector3){ 0, 0.006f, 0 }, lw, seed, 3000);
+        RingRibbon(p, T, n, (Vector3){ 0, -0.006f, 0 }, lw, seed, 3000);
+    }
+    if (!((p->edgeOff >> 1) & 1u)) {
+        RingRibbon(p, B, n, (Vector3){ 0, 0.006f, 0 }, lw, seed, 3100);
+        RingRibbon(p, B, n, (Vector3){ 0, -0.006f, 0 }, lw, seed, 3100);
+    }
+    /* garis siluet: silinder yang sedikit lebih besar, digambar hitam hanya sisi belakangnya,
+       jadi garis hitamnya selalu mengikuti kamera dari sudut mana pun */
+    float t = lw * 0.9f;
+    float hy0 = y0 - t, hy1 = y1 + t;
+    Vector3 HB[25], HT[25];
+    for (int i = 0; i <= n; i++) {
+        int k = i % n;
+        float a = 2.0f * PI * (float)k / n;
+        float jb = 0.6f + 0.8f * Rnd(seed, 4000, (unsigned)k);
+        float jt = 0.6f + 0.8f * Rnd(seed, 4100, (unsigned)k);
+        HB[i] = (Vector3){ cosf(a) * (rbx + t * jb), hy0, sinf(a) * (rbz + t * jb) };
+        HT[i] = (Vector3){ cosf(a) * (rtx + t * jt), hy1, sinf(a) * (rtz + t * jt) };
+    }
+    Color unused = { 0, 0, 0, 255 };
+    for (int i = 0; i < n; i++) {
+        float am = 2.0f * PI * ((float)i + 0.5f) / n;
+        Vector3 nr = vnorm((Vector3){ cosf(am) * p->h, slope, sinf(am) * p->h });
+        TriOut(p, HB[i], HB[i + 1], HT[i + 1], nr, unused, 1);
+        TriOut(p, HB[i], HT[i + 1], HT[i], nr, unused, 1);
+        TriOut(p, (Vector3){ 0, hy1, 0 }, HT[i], HT[i + 1], (Vector3){ 0, 1, 0 }, unused, 1);
+        TriOut(p, (Vector3){ 0, hy0, 0 }, HB[i], HB[i + 1], (Vector3){ 0, -1, 0 }, unused, 1);
+    }
+}
+
 /* tepi dua bidang datar yang menempel dan sebidang -> tidak digaris */
 typedef struct { Vector3 a, b, n; int part, edge; } EdgeRec;
 static EdgeRec edgeRecs[MAX_EDGES];
@@ -439,7 +557,7 @@ static void ComputeJoins(const Part *arr, int cnt)
     int ne = 0;
     for (int i = 0; i < cnt; i++) {
         const Part *p = &arr[i];
-        if (p->type == P_BOX) continue;
+        if (p->type == P_BOX || p->type == P_CYL) continue;
         Vector2 pts[32]; int grp[32];
         int n = PartPoly(p, pts, grp);
         Vector3 nw = Rot(p, (Vector3){ 0, 0, 1 });
@@ -467,21 +585,25 @@ static void ComputeJoins(const Part *arr, int cnt)
 }
 
 /* bake sekumpulan bagian ke buffer tujuan */
-static void BakeParts(const Part *arr, int cnt, Baked *out)
+static void BakeParts(const Part *arr, int cnt, Baked *out, Baked *hullOut)
 {
     bkT = out;
+    bkHT = hullOut;
     out->n = 0;
+    hullOut->n = 0;
     ComputeJoins(arr, cnt);
     for (int i = 0; i < cnt; i++) {
         if (arr[i].type == P_BOX) BakeBox(&arr[i]);
+        else if (arr[i].type == P_CYL) BakeCyl(&arr[i]);
         else BakePlane(&arr[i], i);
     }
     bkT = &bk;
+    bkHT = &bkHull;
 }
 
 static void RebakeAll(void)
 {
-    BakeParts(parts, partCount, &bk);
+    BakeParts(parts, partCount, &bk, &bkHull);
     bakeDirty = false;
 }
 
@@ -495,10 +617,44 @@ static void DrawBaked(void)
     rlEnd();
 }
 
+/* kulit hitam silinder/kerucut: hanya sisi belakang yang digambar */
+static void DrawHullBaked(void)
+{
+    if (bkHull.n < 3) return;
+    rlSetCullFace(RL_CULL_FACE_FRONT);
+    rlEnableBackfaceCulling();
+    rlBegin(RL_TRIANGLES);
+    rlColor4ub(20, 20, 20, 255);
+    for (int i = 0; i < bkHull.n; i++) rlVertex3f(bkHull.v[i * 3], bkHull.v[i * 3 + 1], bkHull.v[i * 3 + 2]);
+    rlEnd();
+    rlDrawRenderBatchActive();
+    rlSetCullFace(RL_CULL_FACE_BACK);
+    rlDisableBackfaceCulling();
+}
+
 /* kerangka bagian terpilih (oranye), tepi yang sedang diedit (magenta) */
 static void DrawSel(const Part *p)
 {
     Color sel = ORANGE, ed = MAGENTA;
+    if (p->type == P_CYL) {
+        int n = p->sides;
+        if (n < 3) n = 3;
+        if (n > 24) n = 24;
+        float tr = p->radius;
+        if (tr < 0) tr = 0;
+        if (tr > 1) tr = 1;
+        float rbx = p->w * 0.5f, rbz = p->d * 0.5f, rtx = rbx * tr, rtz = rbz * tr;
+        float y0 = -p->h * 0.5f, y1 = p->h * 0.5f;
+        for (int i = 0; i < n; i++) {
+            float a0 = 2.0f * PI * i / n, a1 = 2.0f * PI * (i + 1) / n;
+            Vector3 b0 = { cosf(a0) * rbx, y0, sinf(a0) * rbz }, b1 = { cosf(a1) * rbx, y0, sinf(a1) * rbz };
+            Vector3 t0 = { cosf(a0) * rtx, y1, sinf(a0) * rtz }, t1 = { cosf(a1) * rtx, y1, sinf(a1) * rtz };
+            DrawLine3D(Xf(p, t0), Xf(p, t1), editEdge == 0 ? ed : sel);
+            DrawLine3D(Xf(p, b0), Xf(p, b1), editEdge == 1 ? ed : sel);
+            if (i % 4 == 0) DrawLine3D(Xf(p, b0), Xf(p, t0), sel);
+        }
+        return;
+    }
     if (p->type == P_BOX) {
         for (int e = 0; e < 12; e++)
             DrawLine3D(Xf(p, BoxCorner(p, BE[e][0])), Xf(p, BoxCorner(p, BE[e][1])), e == editEdge ? ed : sel);
@@ -519,16 +675,24 @@ static void AddPart(int type)
     Part p = { 0 };
     p.type = type;
     p.w = 1; p.h = 1; p.d = 1;
-    p.sides = (type == P_NGON) ? 6 : 4;
+    p.sides = (type == P_NGON) ? 6 : (type == P_CYL ? 16 : 4);
+    if (type == P_CYL) { p.h = 1.5f; p.radius = 1.0f; }
     p.gray = 250;
     p.lineW = 0.035f;
-    p.scribble = 3;
+    p.scribble = 0;
     p.seed = GetRandomValue(1, 99999);
     p.outline = 1;
-    p.pos = (Vector3){ 0, 0.5f, 0 };
+    p.pos = (Vector3){ 0, p.h * 0.5f, 0 };
     parts[partCount] = p;
     selected = partCount++;
     editEdge = 0;
+}
+
+static void AddCone(void)
+{
+    int before = partCount;
+    AddPart(P_CYL);
+    if (partCount > before) parts[selected].radius = 0.0f;
 }
 
 static void DuplicateSelected(void)
@@ -736,41 +900,62 @@ static void LibExportSel(void)
 }
 
 /* ======================= rakitan jadi mesh GPU ======================= */
-static void MakeProto(Proto *pr, const char *name, const Part *arr, int cnt)
+static Mesh MeshFromBaked(const Baked *t, float *mn, float *mx)
 {
-    memset(pr, 0, sizeof *pr);
-    strncpy(pr->name, name, 31);
-    Baked tmp = { 0 };
-    BakeParts(arr, cnt, &tmp);
-    if (tmp.n < 3) { free(tmp.v); free(tmp.c); return; }
-    int n = tmp.n - tmp.n % 3;
+    int n = t->n - t->n % 3;
     Mesh m = { 0 };
     m.vertexCount = n;
     m.triangleCount = n / 3;
     m.vertices = (float *)MemAlloc((unsigned)n * 3 * sizeof(float));
     m.colors = (unsigned char *)MemAlloc((unsigned)n * 4);
-    float mn[3] = { 1e9f, 1e9f, 1e9f }, mx[3] = { -1e9f, -1e9f, -1e9f };
     for (int i = 0; i < n; i++) {
         for (int k = 0; k < 3; k++) {
-            float v = tmp.v[i * 3 + k];
+            float v = t->v[i * 3 + k];
             m.vertices[i * 3 + k] = v;
-            if (v < mn[k]) mn[k] = v;
-            if (v > mx[k]) mx[k] = v;
-            m.colors[i * 4 + k] = tmp.c[i * 3 + k];
+            if (mn && v < mn[k]) mn[k] = v;
+            if (mx && v > mx[k]) mx[k] = v;
+            m.colors[i * 4 + k] = t->c[i * 3 + k];
         }
         m.colors[i * 4 + 3] = 255;
     }
     UploadMesh(&m, false);
-    pr->mesh = m;
+    return m;
+}
+
+static void MakeProto(Proto *pr, const char *name, const Part *arr, int cnt)
+{
+    memset(pr, 0, sizeof *pr);
+    strncpy(pr->name, name, 31);
+    static Part varParts[MAX_PARTS];
+    for (int var = 0; var < 3; var++) {
+        /* tiga variasi: benih garis digeser supaya goyangannya berbeda */
+        for (int i = 0; i < cnt; i++) { varParts[i] = arr[i]; varParts[i].seed += var * 7919; }
+        Baked tmp = { 0 }, th = { 0 };
+        BakeParts(varParts, cnt, &tmp, &th);
+        if (tmp.n < 3) {
+            free(tmp.v); free(tmp.c); free(th.v); free(th.c);
+            for (int k = 0; k < var; k++) {
+                UnloadMesh(pr->mesh[k]);
+                if (pr->hasHull) UnloadMesh(pr->hull[k]);
+            }
+            pr->ok = 0;
+            pr->hasHull = 0;
+            return;
+        }
+        float mn[3] = { 1e9f, 1e9f, 1e9f }, mx[3] = { -1e9f, -1e9f, -1e9f };
+        pr->mesh[var] = MeshFromBaked(&tmp, mn, mx);
+        if (th.n >= 3) { pr->hull[var] = MeshFromBaked(&th, NULL, NULL); pr->hasHull = 1; }
+        if (var == 0) {
+            pr->minx = mn[0]; pr->maxx = mx[0];
+            pr->miny = mn[1]; pr->maxy = mx[1];
+            pr->minz = mn[2]; pr->maxz = mx[2];
+            pr->center = (Vector3){ (mn[0] + mx[0]) * 0.5f, (mn[1] + mx[1]) * 0.5f, (mn[2] + mx[2]) * 0.5f };
+            float ex = (mx[0] - mn[0]) * 0.5f, ey = (mx[1] - mn[1]) * 0.5f, ez = (mx[2] - mn[2]) * 0.5f;
+            pr->radius = sqrtf(ex * ex + ey * ey + ez * ez);
+        }
+        free(tmp.v); free(tmp.c); free(th.v); free(th.c);
+    }
     pr->ok = 1;
-    pr->minx = mn[0]; pr->maxx = mx[0];
-    pr->miny = mn[1]; pr->maxy = mx[1];
-    pr->minz = mn[2]; pr->maxz = mx[2];
-    pr->center = (Vector3){ (mn[0] + mx[0]) * 0.5f, (mn[1] + mx[1]) * 0.5f, (mn[2] + mx[2]) * 0.5f };
-    float ex = (mx[0] - mn[0]) * 0.5f, ey = (mx[1] - mn[1]) * 0.5f, ez = (mx[2] - mn[2]) * 0.5f;
-    pr->radius = sqrtf(ex * ex + ey * ey + ez * ez);
-    free(tmp.v);
-    free(tmp.c);
 }
 
 static int FindProto(const char *name)
@@ -786,7 +971,7 @@ static void ResolveInsts(void)
 
 static void ReloadProtos(void)
 {
-    for (int i = 0; i < protoCount; i++) if (protos[i].ok) UnloadMesh(protos[i].mesh);
+    for (int i = 0; i < protoCount; i++) if (protos[i].ok) for (int k = 0; k < 3; k++) { UnloadMesh(protos[i].mesh[k]); if (protos[i].hasHull) UnloadMesh(protos[i].hull[k]); }
     protoCount = 0;
     static Part tmpParts[MAX_PARTS];
     for (int i = 0; i < libCount && protoCount < MAX_PROTO; i++) {
@@ -811,7 +996,7 @@ static Part MkBox(float x, float y, float z, float w, float h, float d, int gray
     p.sides = 4;
     p.gray = gray;
     p.lineW = 0.03f;
-    p.scribble = 2;
+    p.scribble = 0;
     p.seed = seed;
     p.outline = 1;
     return p;
@@ -831,7 +1016,7 @@ static void MakePlayer(void)
     playerOk = playerProto.ok != 0;
 }
 
-static void DrawProto(const Proto *pr, float x, float y, float z, float yawRad, float s)
+static Matrix MakeM(float x, float y, float z, float yawRad, float s)
 {
     float c = cosf(yawRad) * s, sn = sinf(yawRad) * s;
     Matrix m = { 0 };
@@ -839,7 +1024,17 @@ static void DrawProto(const Proto *pr, float x, float y, float z, float yawRad, 
     m.m4 = 0;   m.m5 = s; m.m6 = 0;   m.m7 = 0;
     m.m8 = sn;  m.m9 = 0; m.m10 = c;  m.m11 = 0;
     m.m12 = x;  m.m13 = y; m.m14 = z; m.m15 = 1;
-    DrawMesh(pr->mesh, matDef, m);
+    return m;
+}
+
+static void DrawProto(const Proto *pr, float x, float y, float z, float yawRad, float s)
+{
+    DrawMesh(pr->mesh[wobbleFrame], matDef, MakeM(x, y, z, yawRad, s));
+}
+
+static void DrawProtoHull(const Proto *pr, float x, float y, float z, float yawRad, float s)
+{
+    if (pr->hasHull) DrawMesh(pr->hull[wobbleFrame], matDef, MakeM(x, y, z, yawRad, s));
 }
 
 static void DrawInstancesNear(Vector3 center, float maxd)
@@ -851,6 +1046,18 @@ static void DrawInstancesNear(Vector3 center, float maxd)
         if (dx * dx + dz * dz > maxd * maxd) continue;
         DrawProto(&protos[in->proto], in->x, in->y, in->z, in->ry * DEG2RAD, in->s);
     }
+    /* putaran kedua: kulit hitam silinder/kerucut, hanya sisi belakang */
+    rlSetCullFace(RL_CULL_FACE_FRONT);
+    rlEnableBackfaceCulling();
+    for (int i = 0; i < instCount; i++) {
+        const Inst *in = &insts[i];
+        if (in->proto < 0) continue;
+        float dx = in->x - center.x, dz = in->z - center.z;
+        if (dx * dx + dz * dz > maxd * maxd) continue;
+        DrawProtoHull(&protos[in->proto], in->x, in->y, in->z, in->ry * DEG2RAD, in->s);
+    }
+    rlSetCullFace(RL_CULL_FACE_BACK);
+    rlDisableBackfaceCulling();
 }
 
 static void DrawInstBox(const Inst *in)
@@ -1093,7 +1300,12 @@ static void SwitchMode(int nm)
     mode = nm;
 }
 
-static const char *typeName[3] = { "Bidang", "Poligon", "Balok" };
+static const char *typeName[4] = { "Bidang", "Poligon", "Balok", "Silinder" };
+static const char *PartName(const Part *p)
+{
+    if (p->type == P_CYL && p->radius < 0.05f) return "Kerucut";
+    return typeName[p->type];
+}
 static const Color PAPER = { 236, 233, 224, 255 };
 
 /* ======================= Mode Main ======================= */
@@ -1274,7 +1486,7 @@ static void FrameEditor(int W, int H)
     DrawGrid(40, 1.0f);
     rlPopMatrix();
     rlDisableBackfaceCulling();
-    if (mode == MODE_RAKIT) DrawBaked();
+    if (mode == MODE_RAKIT) { DrawBaked(); rlDrawRenderBatchActive(); DrawHullBaked(); }
     else DrawInstancesNear(camTarget, 60.0f);
     rlDrawRenderBatchActive();
     rlEnableBackfaceCulling();
@@ -1311,6 +1523,7 @@ static void FrameEditor(int W, int H)
     if (GuiButton((Rectangle){ 524, 5, 36, 30 }, "+")) camDist -= 1.0f;
     if (GuiButton((Rectangle){ 566, 5, 36, 30 }, "-")) camDist += 1.0f;
     PanButtons(608, 5);
+    if (GuiButton((Rectangle){ 772, 5, 112, 30 }, wobbleOn ? "Goyang:ON" : "Goyang:OFF")) wobbleOn = !wobbleOn;
 
     static const float steps[5] = { 0.01f, 0.05f, 0.1f, 0.5f, 1.0f };
     float stepV = steps[stepIdx];
@@ -1323,19 +1536,21 @@ static void FrameEditor(int W, int H)
         listText[0] = 0;
         for (int i = 0; i < partCount; i++) {
             char item[28];
-            snprintf(item, sizeof item, "%s%s %d", i ? ";" : "", typeName[parts[i].type], i);
+            snprintf(item, sizeof item, "%s%s %d", i ? ";" : "", PartName(&parts[i]), i);
             strcat(listText, item);
         }
         if (partCount == 0) strcpy(listText, "(kosong)");
         int active = selected;
-        GuiListView((Rectangle){ 6, TH + 30, LW - 12, H - TH - 30 - 128 }, listText, &listScroll, &active);
+        GuiListView((Rectangle){ 6, TH + 30, LW - 12, H - TH - 30 - 150 }, listText, &listScroll, &active);
         if (partCount > 0 && active >= 0 && active < partCount && active != selected) { selected = active; editEdge = 0; }
-        if (GuiButton((Rectangle){ 6, H - 122, 91, 36 }, "Bidang")) AddPart(P_RECT);
-        if (GuiButton((Rectangle){ 103, H - 122, 91, 36 }, "Poligon")) AddPart(P_NGON);
-        if (GuiButton((Rectangle){ 6, H - 82, 91, 36 }, "Balok")) AddPart(P_BOX);
-        if (GuiButton((Rectangle){ 103, H - 82, 91, 36 }, "Salin")) DuplicateSelected();
-        if (GuiButton((Rectangle){ 6, H - 42, 91, 36 }, "Hapus")) DeleteSelected();
-        if (GuiButton((Rectangle){ 103, H - 42, 91, 36 }, "Fokus") && selected >= 0 && selected < partCount) camTarget = parts[selected].pos;
+        if (GuiButton((Rectangle){ 6, H - 146, 91, 32 }, "Bidang")) AddPart(P_RECT);
+        if (GuiButton((Rectangle){ 103, H - 146, 91, 32 }, "Poligon")) AddPart(P_NGON);
+        if (GuiButton((Rectangle){ 6, H - 110, 91, 32 }, "Balok")) AddPart(P_BOX);
+        if (GuiButton((Rectangle){ 103, H - 110, 91, 32 }, "Silinder")) AddPart(P_CYL);
+        if (GuiButton((Rectangle){ 6, H - 74, 91, 32 }, "Kerucut")) AddCone();
+        if (GuiButton((Rectangle){ 103, H - 74, 91, 32 }, "Salin")) DuplicateSelected();
+        if (GuiButton((Rectangle){ 6, H - 38, 91, 32 }, "Hapus")) DeleteSelected();
+        if (GuiButton((Rectangle){ 103, H - 38, 91, 32 }, "Fokus") && selected >= 0 && selected < partCount) camTarget = parts[selected].pos;
 
         /* ===== kanan: inspector ===== */
         GuiPanel((Rectangle){ W - RW, TH, RW, H - TH }, "Inspector");
@@ -1354,15 +1569,15 @@ static void FrameEditor(int W, int H)
             } else if (tab == 1) {
                 Row(ix, y, iw, "Lebar", &p->w, stepV, 0.05f, 50); y += 34;
                 Row(ix, y, iw, "Tinggi", &p->h, stepV, 0.05f, 50); y += 34;
-                if (p->type == P_BOX) { Row(ix, y, iw, "Dalam", &p->d, stepV, 0.05f, 50); y += 34; }
-                if (p->type == P_NGON) { RowInt(ix, y, iw, "Sisi", &p->sides, 1, 3, 24); y += 34; }
+                if (p->type == P_BOX || p->type == P_CYL) { Row(ix, y, iw, "Dalam", &p->d, stepV, 0.05f, 50); y += 34; }
+                if (p->type == P_NGON || p->type == P_CYL) { RowInt(ix, y, iw, "Sisi", &p->sides, 1, 3, 24); y += 34; }
                 if (p->type == P_RECT) { Row(ix, y, iw, "Bulat", &p->radius, stepV, 0, 25); y += 34; }
+                if (p->type == P_CYL) { Row(ix, y, iw, "Atas", &p->radius, 0.1f, 0, 1); y += 34; }
                 RowInt(ix, y, iw, "Abu", &p->gray, 15, 0, 255); y += 34;
                 if (GuiButton((Rectangle){ ix, y, iw, 30 }, TextFormat("Langkah: %.2f", stepV))) stepIdx = (stepIdx + 1) % 5;
             } else {
                 Row(ix, y, iw, "Tebal", &p->lineW, 0.01f, 0.01f, 0.3f); y += 34;
-                RowInt(ix, y, iw, "Coret", &p->scribble, 1, 0, 40); y += 34;
-                if (GuiButton((Rectangle){ ix, y, iw, 30 }, "Acak coret")) p->seed = GetRandomValue(1, 99999);
+                if (GuiButton((Rectangle){ ix, y, iw, 30 }, "Acak garis")) p->seed = GetRandomValue(1, 99999);
                 y += 34;
                 if (GuiButton((Rectangle){ ix, y, iw, 30 }, p->outline ? "Garis: ON" : "Garis: OFF")) p->outline = !p->outline;
                 y += 34;
@@ -1469,6 +1684,7 @@ static void Frame(void)
 #endif
     int W = GetScreenWidth(), H = GetScreenHeight();
     GuiSetStyle(DEFAULT, TEXT_SIZE, H < 400 ? 14 : 18);
+    wobbleFrame = wobbleOn ? ((int)(GetTime() * 6.0)) % 3 : 0; /* 6 gambar per detik, 3 variasi */
     if (mode == MODE_MAIN) FramePlay(W, H);
     else FrameEditor(W, H);
 }
