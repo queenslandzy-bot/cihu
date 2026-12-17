@@ -38,7 +38,7 @@ if(EMSCRIPTEN)
     target_link_options(engine PRIVATE
         -sUSE_GLFW=3
         -sALLOW_MEMORY_GROWTH=1
-        "-sEXPORTED_FUNCTIONS=_main,_malloc,_free,_OnAtlasBytes"
+        "-sEXPORTED_FUNCTIONS=_main,_malloc,_free"
         "-sEXPORTED_RUNTIME_METHODS=UTF8ToString,stringToUTF8,lengthBytesUTF8,HEAPU8"
         "SHELL:--shell-file ${CMAKE_SOURCE_DIR}/shell.html")
     if(EXISTS ${CMAKE_SOURCE_DIR}/assets/atlas.png)
