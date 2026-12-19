@@ -25,23 +25,40 @@ if(NOT EXISTS ${RAYGUI_DIR}/raygui.h)
     endif()
 endif()
 
+# --- Lua 5.4: bahasa skrip untuk logika game ---
+FetchContent_Declare(lua URL https://www.lua.org/ftp/lua-5.4.7.tar.gz)
+FetchContent_MakeAvailable(lua)
+set(LUA_SRC_DIR ${lua_SOURCE_DIR}/src)
+set(LUA_FILES
+    lapi.c lcode.c lctype.c ldebug.c ldo.c ldump.c lfunc.c lgc.c llex.c lmem.c lobject.c
+    lopcodes.c lparser.c lstate.c lstring.c ltable.c ltm.c lundump.c lvm.c lzio.c
+    lauxlib.c lbaselib.c lcorolib.c ldblib.c liolib.c lmathlib.c loadlib.c loslib.c
+    lstrlib.c ltablib.c lutf8lib.c linit.c)
+list(TRANSFORM LUA_FILES PREPEND ${LUA_SRC_DIR}/)
+add_library(lualib54 STATIC ${LUA_FILES})
+target_include_directories(lualib54 PUBLIC ${LUA_SRC_DIR})
+if(UNIX AND NOT EMSCRIPTEN)
+    target_link_libraries(lualib54 PUBLIC m)
+endif()
+
 if(EMSCRIPTEN)
     set(CMAKE_EXECUTABLE_SUFFIX ".html")
 endif()
 
 add_executable(engine src/main.c)
 target_include_directories(engine PRIVATE ${RAYGUI_DIR})
-target_link_libraries(engine raylib)
+target_link_libraries(engine raylib lualib54)
 
 if(EMSCRIPTEN)
     set_target_properties(engine PROPERTIES OUTPUT_NAME "index")
     target_link_options(engine PRIVATE
         -sUSE_GLFW=3
         -sALLOW_MEMORY_GROWTH=1
-        "-sEXPORTED_FUNCTIONS=_main,_malloc,_free"
+        "-sEXPORTED_FUNCTIONS=_main,_malloc,_free,_OnAtlasBytes,_OnScriptText"
         "-sEXPORTED_RUNTIME_METHODS=UTF8ToString,stringToUTF8,lengthBytesUTF8,HEAPU8"
         "SHELL:--shell-file ${CMAKE_SOURCE_DIR}/shell.html")
-    if(EXISTS ${CMAKE_SOURCE_DIR}/assets/atlas.png)
+    file(GLOB ASSET_FILES "${CMAKE_SOURCE_DIR}/assets/*")
+    if(ASSET_FILES)
         target_link_options(engine PRIVATE
             "SHELL:--preload-file ${CMAKE_SOURCE_DIR}/assets@/assets")
     endif()

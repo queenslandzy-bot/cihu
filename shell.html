@@ -4,6 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <title>PNG 3D Editor</title>
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#32363e">
+<link rel="apple-touch-icon" href="icon-192.png">
 <style>
   html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #202228; overscroll-behavior: none; }
   canvas { display: block; position: fixed; left: 0; top: 0; border: 0; outline: none; touch-action: none; }
@@ -13,6 +16,7 @@
 <canvas id="canvas" oncontextmenu="event.preventDefault()" tabindex="-1"></canvas>
 <script>
   var Module = { canvas: document.getElementById('canvas') };
+  if ('serviceWorker' in navigator) { window.addEventListener('load', function () { navigator.serviceWorker.register('sw.js').catch(function () {}); }); }
 </script>
 {{{ SCRIPT }}}
 </body>

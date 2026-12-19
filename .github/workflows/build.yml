@@ -50,6 +50,7 @@ jobs:
           cmake --build build-web
           mkdir public
           cp build-web/index.* public/
+          cp manifest.json sw.js icon-192.png icon-512.png public/ || true
       - uses: actions/upload-pages-artifact@v3
         with:
           path: public
